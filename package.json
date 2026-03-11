@@ -1,0 +1,17 @@
+{
+  "name": "tonplay-automation-server",
+  "version": "1.0.0",
+  "description": "Automates TON deposits, battle pass activation and withdrawals for TonPlay",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.0.0",
+    "node-fetch": "^3.3.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

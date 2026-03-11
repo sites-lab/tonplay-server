@@ -1,0 +1,23 @@
+# fly.toml — Fly.io configuration for TonPlay Automation Server
+
+app = "tonplay-server"        # Change this to your preferred app name
+primary_region = "ams"        # Amsterdam — change if you prefer: fra, lhr, sin, etc.
+
+[build]
+  # Uses the Dockerfile in this folder
+
+[env]
+  NODE_ENV = "production"
+
+# No HTTP port needed — this is a background worker, not a web server
+# But Fly.io requires at least a minimal health check to keep it alive
+[http_service]
+  internal_port = 3000
+  force_https   = false
+  auto_stop_machines  = false   # ← IMPORTANT: never sleep
+  auto_start_machines = true
+  min_machines_running = 1      # always keep 1 instance running
+
+[[vm]]
+  size   = "shared-cpu-1x"     # smallest (free tier)
+  memory = "256mb"
