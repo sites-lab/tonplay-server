@@ -1,61 +1,43 @@
 /**
  * TonPlay Automation Server
- * ─────────────────────────────────────────────────────────────────
- * Watches the TON blockchain for incoming transactions on your wallet,
- * then automatically:
- *   • Unlocks withdrawals (1 TON deposits with Telegram ID comment)
- *   • Activates Battle Passes (5 TON = Basic, 15 TON = Gold)
- *   • Processes withdrawal requests from Firestore
- *   • Sends Telegram notifications for every action
- * ─────────────────────────────────────────────────────────────────
- * Requirements:  node >= 18   |   npm install
- * Usage:         node server.js
+ * Watches TON blockchain for incoming transactions and automatically:
+ *   • Unlocks withdrawals (any deposit >= 1 TON)
+ *   • Activates Basic Pass (5 TON)
+ *   • Activates Gold Pass (15 TON)
+ *   • Upgrades Basic to Gold (10 TON)
+ *   • Notifies admin for withdrawal requests
  */
 
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import fetch from "node-fetch";
 import * as fs from "fs";
+import { createServer } from "http";
 
-// ─── CONFIG ─────────────────────────────────────────────────────────────────
+// ─── CONFIG ──────────────────────────────────────────────────────────────────
 const CONFIG = {
-  // Your TON wallet that receives payments
   YOUR_WALLET: "UQDx51qCUN_QsyPpwzYoUhPYlXcucLIjcjHetr2oYZVj7Zq6",
-
-  // TON Center API (free — get key at https://toncenter.com/api/v2/)
   TONCENTER_API: "https://toncenter.com/api/v2",
-  TONCENTER_KEY: process.env.TONCENTER_KEY || "", // put in .env
-
-  // Telegram Bot
+  TONCENTER_KEY: process.env.TONCENTER_KEY || "",
   TG_BOT_TOKEN: process.env.TG_BOT_TOKEN || "8681109703:AAEEPc3hw3iniKA7GH3uMk47l5ace__hxgU",
   TG_ADMIN_CHAT: process.env.TG_ADMIN_CHAT || "5222030484",
-
-  // How often to check blockchain (ms)
   POLL_INTERVAL_MS: 30_000,
-
-  // How often to process pending withdrawal requests (ms)
   WITHDRAW_INTERVAL_MS: 60_000,
-
-  // Path to your Firebase service account JSON key
   FIREBASE_KEY_PATH: process.env.FIREBASE_KEY_PATH || "./serviceAccountKey.json",
-
-  // Your sender wallet mnemonic (for auto-sending withdrawals)
-  // LEAVE EMPTY if you want to approve withdrawals manually
-  SENDER_MNEMONIC: process.env.SENDER_MNEMONIC || "",
 };
 
-// ─── FIREBASE INIT ────────────────────────────────────────────────────────────
+// ─── FIREBASE ────────────────────────────────────────────────────────────────
 let db;
 function initFirebase() {
   let serviceAccount;
   if (process.env.FIREBASE_KEY_JSON) {
     serviceAccount = JSON.parse(process.env.FIREBASE_KEY_JSON);
-    console.log("Firebase key loaded from environment (Fly.io)");
+    console.log("Firebase key loaded from environment (Railway)");
   } else if (fs.existsSync(CONFIG.FIREBASE_KEY_PATH)) {
     serviceAccount = JSON.parse(fs.readFileSync(CONFIG.FIREBASE_KEY_PATH, "utf8"));
     console.log("Firebase key loaded from local file");
   } else {
-    console.error("Firebase key not found! Set FIREBASE_KEY_JSON env variable or place serviceAccountKey.json here.");
+    console.error("Firebase key not found! Set FIREBASE_KEY_JSON env variable.");
     process.exit(1);
   }
   initializeApp({ credential: cert(serviceAccount) });
@@ -76,36 +58,28 @@ async function tgSend(text) {
       }),
     });
   } catch (e) {
-    console.warn("⚠️  TG notify failed:", e.message);
+    console.warn("TG notify failed:", e.message);
   }
 }
 
 // ─── TON CENTER API ───────────────────────────────────────────────────────────
-async function getTransactions(limit = 20, lt = null, hash = null) {
+async function getTransactions(limit = 50) {
   const params = new URLSearchParams({
     address: CONFIG.YOUR_WALLET,
     limit: String(limit),
     archival: "false",
   });
   if (CONFIG.TONCENTER_KEY) params.append("api_key", CONFIG.TONCENTER_KEY);
-  if (lt && hash) {
-    params.append("lt", lt);
-    params.append("hash", hash);
-  }
-
-  const url = `${CONFIG.TONCENTER_API}/getTransactions?${params}`;
-  const res = await fetch(url);
+  const res = await fetch(`${CONFIG.TONCENTER_API}/getTransactions?${params}`);
   const data = await res.json();
   if (!data.ok) throw new Error("TonCenter error: " + JSON.stringify(data));
   return data.result || [];
 }
 
-// Parse nano-TON to TON
 function nanoToTon(nano) {
   return Number(nano) / 1e9;
 }
 
-// Extract comment from a TON transaction
 function extractComment(tx) {
   try {
     const msg = tx.in_msg;
@@ -117,31 +91,33 @@ function extractComment(tx) {
   return null;
 }
 
-// ─── LAST-PROCESSED TRACKER ──────────────────────────────────────────────────
-// Stored in Firestore settings/automation so it survives restarts
+// ─── LAST PROCESSED TRACKER ──────────────────────────────────────────────────
 async function getLastProcessedLt() {
-  const snap = await db.doc("settings/automation").get();
-  return snap.exists ? snap.data().lastLt || "0" : "0";
+  try {
+    const snap = await db.doc("settings/automation").get();
+    return snap.exists ? snap.data().lastLt || "0" : "0";
+  } catch { return "0"; }
 }
+
 async function setLastProcessedLt(lt) {
   await db.doc("settings/automation").set({ lastLt: lt, updatedAt: Timestamp.now() }, { merge: true });
 }
 
-// ─── CORE: PROCESS ONE DEPOSIT TX ────────────────────────────────────────────
+// ─── PROCESS ONE DEPOSIT ──────────────────────────────────────────────────────
 async function processDeposit(tx) {
   const amount = nanoToTon(tx.in_msg?.value || 0);
   const senderAddr = tx.in_msg?.source || "";
   const comment = extractComment(tx) || "";
-  const txHash = tx.transaction_id?.hash || tx.hash || "unknown";
+  const txHash = tx.transaction_id?.hash || "unknown";
 
-  // Comment should be the user's Telegram ID
-  const userId = comment.replace(/\D/g, ""); // strip non-digits
+  // Comment must be the user's Telegram ID
+  const userId = comment.replace(/\D/g, "");
   if (!userId) {
-    console.log(`  ⚠️  No user ID in comment for tx ${txHash.slice(0, 8)}… (${amount} TON)`);
+    console.log(`  ⚠️  No user ID in comment for tx ${txHash.slice(0, 8)} (${amount} TON)`);
     return;
   }
 
-  console.log(`\n💰 Deposit: ${amount} TON | User: ${userId} | Sender: ${senderAddr.slice(0, 20)}…`);
+  console.log(`\n💰 Deposit: ${amount} TON | User: ${userId} | From: ${senderAddr.slice(0, 20)}...`);
 
   const userRef = db.doc(`users/${userId}`);
   const userSnap = await userRef.get();
@@ -156,135 +132,108 @@ async function processDeposit(tx) {
   const userName = user.userName || "Unknown";
   const currentPass = user.battlePass || "none";
 
-  // ── CASE 1: 1 TON → unlock withdrawals ───────────────────────────────────
-  if (Math.abs(amount - 1) < 0.01) {
-    if (user.withdrawUnlocked) {
-      console.log(`  ℹ️  User ${userId} already unlocked`);
-      return;
-    }
-    await userRef.set({ withdrawUnlocked: true, withdrawUnlockedAt: Timestamp.now(), userTonAddress: senderAddr }, { merge: true });
-    // Mark any pending unlock notifications as done
+  // Always save sender address + unlock withdrawals for any deposit >= 1 TON
+  const updates = { userTonAddress: senderAddr };
+  let withdrawMsg = "";
+  if (amount >= 1 && !user.withdrawUnlocked) {
+    updates.withdrawUnlocked = true;
+    updates.withdrawUnlockedAt = Timestamp.now();
     await markDepositNotificationsDone(userId, "withdraw_unlock");
-    console.log(`  ✅ Withdraw unlocked for @${userName} (${userId})`);
-    await tgSend(`🔓 *Withdrawals Auto-Unlocked!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *1 TON*\n📤 From: \`${senderAddr}\`\n\n✅ Done automatically — no action needed.`);
+    withdrawMsg = "\n🔓 Withdrawals unlocked!";
+    console.log(`  🔓 Withdraw unlocked for @${userName}`);
   }
 
-  // ── CASE 2: 5 TON → Basic Battle Pass ────────────────────────────────────
-  else if (Math.abs(amount - 5) < 0.1) {
+  // ── 5 TON → Basic Pass ───────────────────────────────────────────────────
+  if (Math.abs(amount - 5) < 0.1) {
     if (currentPass === "basic" || currentPass === "gold") {
-      console.log(`  ℹ️  User ${userId} already has a pass: ${currentPass}`);
+      console.log(`  ℹ️  Already has pass: ${currentPass}`);
+      await userRef.set(updates, { merge: true });
       return;
     }
-    await userRef.set({ battlePass: "basic", bpActivatedAt: Timestamp.now(), userTonAddress: senderAddr }, { merge: true });
+    updates.battlePass = "basic";
+    updates.bpActivatedAt = Timestamp.now();
+    await userRef.set(updates, { merge: true });
     await markDepositNotificationsDone(userId, "pass_basic");
     console.log(`  ✅ Basic Pass activated for @${userName}`);
-    await tgSend(`🥈 *Basic Pass Auto-Activated!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *5 TON*\n\n✅ Pass is now active — no action needed.`);
+    await tgSend(`🥈 *Basic Pass Auto-Activated!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *5 TON*${withdrawMsg}\n\n✅ No action needed.`);
   }
 
-  // ── CASE 3: 15 TON → Gold Battle Pass ────────────────────────────────────
+  // ── 15 TON → Gold Pass ───────────────────────────────────────────────────
   else if (Math.abs(amount - 15) < 0.2) {
     if (currentPass === "gold") {
-      console.log(`  ℹ️  User ${userId} already has Gold pass`);
+      console.log(`  ℹ️  Already has Gold pass`);
+      await userRef.set(updates, { merge: true });
       return;
     }
-    await userRef.set({ battlePass: "gold", bpActivatedAt: Timestamp.now(), userTonAddress: senderAddr }, { merge: true });
+    updates.battlePass = "gold";
+    updates.bpActivatedAt = Timestamp.now();
+    await userRef.set(updates, { merge: true });
     await markDepositNotificationsDone(userId, "pass_gold");
     console.log(`  ✅ Gold Pass activated for @${userName}`);
-    await tgSend(`🥇 *Gold Pass Auto-Activated!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *15 TON*\n\n✅ Pass is now active — no action needed.`);
+    await tgSend(`🥇 *Gold Pass Auto-Activated!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *15 TON*${withdrawMsg}\n\n✅ No action needed.`);
   }
 
-  // ── CASE 4: 10 TON → Basic→Gold upgrade ──────────────────────────────────
+  // ── 10 TON → Upgrade Basic to Gold ──────────────────────────────────────
   else if (Math.abs(amount - 10) < 0.15 && currentPass === "basic") {
-    await userRef.set({ battlePass: "gold", bpActivatedAt: Timestamp.now(), userTonAddress: senderAddr }, { merge: true });
+    updates.battlePass = "gold";
+    updates.bpActivatedAt = Timestamp.now();
+    await userRef.set(updates, { merge: true });
     await markDepositNotificationsDone(userId, "pass_gold");
-    console.log(`  ✅ Upgraded to Gold Pass for @${userName}`);
-    await tgSend(`🥇 *Gold Pass Upgrade Auto-Activated!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *10 TON* (upgrade)\n\n✅ Done automatically.`);
+    console.log(`  ✅ Upgraded to Gold for @${userName}`);
+    await tgSend(`🥇 *Gold Pass Upgrade!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *10 TON* (upgrade)${withdrawMsg}\n\n✅ No action needed.`);
   }
 
-  // ── CASE 5: Any other amount → log it ────────────────────────────────────
+  // ── 1 TON → Unlock withdrawals only ─────────────────────────────────────
+  else if (Math.abs(amount - 1) < 0.05) {
+    await userRef.set(updates, { merge: true });
+    console.log(`  ✅ Withdraw unlocked for @${userName}`);
+    await tgSend(`🔓 *Withdrawals Unlocked!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 Sent: *1 TON*\n📤 From: \`${senderAddr}\`\n\n✅ No action needed.`);
+  }
+
+  // ── Any other amount → credit to balance ────────────────────────────────
   else {
-    console.log(`  📥 Unrecognized amount ${amount} TON from user ${userId}`);
-    // Still credit to their balance if > 0
-    if (amount > 0) {
-      const newBalance = +(( user.balance || 0) + amount).toFixed(7);
-      await userRef.set({ balance: newBalance }, { merge: true });
-      await tgSend(`📥 *Custom Deposit Credited*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 *+${amount} TON* added to balance\n\nReview if needed.`);
-    }
+    const newBalance = +((user.balance || 0) + amount).toFixed(7);
+    updates.balance = newBalance;
+    await userRef.set(updates, { merge: true });
+    console.log(`  📥 ${amount} TON credited to @${userName}`);
+    await tgSend(`📥 *Deposit Credited*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 *+${amount} TON* added to balance${withdrawMsg}\n\nReview if needed.`);
   }
 }
 
 async function markDepositNotificationsDone(userId, type) {
-  const q = db.collection("depositNotifications")
-    .where("userId", "==", userId)
-    .where("type", "==", type)
-    .where("status", "==", "pending");
-  const snaps = await q.get();
-  for (const d of snaps.docs) {
-    await d.ref.update({ status: "done", processedAt: Timestamp.now(), processedBy: "server" });
+  try {
+    const q = db.collection("depositNotifications")
+      .where("userId", "==", userId)
+      .where("type", "==", type)
+      .where("status", "==", "pending");
+    const snaps = await q.get();
+    for (const d of snaps.docs) {
+      await d.ref.update({ status: "done", processedAt: Timestamp.now(), processedBy: "server" });
+    }
+  } catch (e) {
+    console.warn("markDepositNotificationsDone error:", e.message);
   }
 }
 
 // ─── WITHDRAWAL PROCESSOR ────────────────────────────────────────────────────
 async function processWithdrawRequests() {
-  const q = db.collection("withdrawRequests").where("status", "==", "pending");
-  const snaps = await q.get();
-  if (snaps.empty) return;
+  try {
+    const q = db.collection("withdrawRequests").where("status", "==", "pending");
+    const snaps = await q.get();
+    if (snaps.empty) return;
 
-  console.log(`\n💸 Found ${snaps.size} pending withdrawal request(s)`);
+    console.log(`\n💸 ${snaps.size} pending withdrawal(s)`);
 
-  for (const doc of snaps.docs) {
-    const req = doc.data();
-    const { userId, userName, amount, tonAddress } = req;
-
-    if (CONFIG.SENDER_MNEMONIC) {
-      // ── AUTO MODE: actually send TON on-chain ───────────────────────────
-      // (Requires @ton/ton library — see SETUP.md for full auto-send setup)
-      console.log(`  🚀 Auto-sending ${amount} TON to ${tonAddress}…`);
-      try {
-        const txHash = await sendTon(tonAddress, amount, `Withdrawal for ${userId}`);
-        await doc.ref.update({ status: "sent", txHash, processedAt: Timestamp.now(), processedBy: "server-auto" });
-        await tgSend(`✅ *Auto Withdrawal Sent!*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 *${amount} TON*\n📬 To: \`${tonAddress}\`\n🔗 TX: \`${txHash}\``);
-      } catch (e) {
-        console.error(`  ❌ Auto-send failed: ${e.message}`);
-        await tgSend(`❌ *Auto Withdrawal FAILED*\n\n👤 @${userName}\n💰 ${amount} TON\nError: ${e.message}\n\n⚠️ Send manually!`);
-      }
-    } else {
-      // ── MANUAL REMINDER MODE: notify admin ─────────────────────────────
-      console.log(`  📢 Notifying admin about withdrawal for @${userName}`);
-      await tgSend(`💸 *Pending Withdrawal Reminder*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 *${amount.toFixed ? amount.toFixed(6) : amount} TON*\n📬 To: \`${tonAddress}\`\n\n👆 Send manually and mark done in Admin Panel.`);
-      // Mark as "notified" so we don't spam
-      await doc.ref.update({ status: "notified", notifiedAt: Timestamp.now() });
+    for (const docSnap of snaps.docs) {
+      const req = docSnap.data();
+      const { userId, userName, amount, tonAddress } = req;
+      console.log(`  📢 Notifying admin: @${userName} wants ${amount} TON`);
+      await tgSend(`💸 *Withdrawal Request*\n\n👤 @${userName}\n🆔 \`${userId}\`\n💰 *${typeof amount === "number" ? amount.toFixed(6) : amount} TON*\n📬 To: \`${tonAddress}\`\n\n⏰ ${new Date().toLocaleString()}\n\n👆 Send manually then mark done in Admin Panel.`);
+      await docSnap.ref.update({ status: "notified", notifiedAt: Timestamp.now() });
     }
+  } catch (e) {
+    console.error("Withdraw processor error:", e.message);
   }
-}
-
-// ─── OPTIONAL AUTO-SEND (uses @ton/ton) ─────────────────────────────────────
-// Uncomment and install: npm install @ton/ton @ton/crypto
-async function sendTon(toAddress, amountTon, comment = "") {
-  // Lazy import so server still starts without the library
-  const { TonClient, WalletContractV4, internal } = await import("@ton/ton");
-  const { mnemonicToPrivateKey } = await import("@ton/crypto");
-
-  const client = new TonClient({ endpoint: "https://toncenter.com/api/v2/jsonRPC", apiKey: CONFIG.TONCENTER_KEY });
-  const keyPair = await mnemonicToPrivateKey(CONFIG.SENDER_MNEMONIC.split(" "));
-  const wallet = WalletContractV4.create({ publicKey: keyPair.publicKey, workchain: 0 });
-  const contract = client.open(wallet);
-  const seqno = await contract.getSeqno();
-
-  await contract.sendTransfer({
-    secretKey: keyPair.secretKey,
-    seqno,
-    messages: [
-      internal({
-        to: toAddress,
-        value: BigInt(Math.round(amountTon * 1e9)).toString(),
-        body: comment,
-        bounce: false,
-      }),
-    ],
-  });
-
-  return `seqno_${seqno}`;
 }
 
 // ─── MAIN POLLING LOOP ────────────────────────────────────────────────────────
@@ -293,7 +242,6 @@ async function pollBlockchain() {
     const lastLt = await getLastProcessedLt();
     const txs = await getTransactions(50);
 
-    // Filter only new incoming transactions
     const newTxs = txs.filter((tx) => {
       const lt = tx.transaction_id?.lt || "0";
       return BigInt(lt) > BigInt(lastLt) && Number(tx.in_msg?.value || 0) > 0;
@@ -304,7 +252,7 @@ async function pollBlockchain() {
       return;
     }
 
-    console.log(`\n🔍 Found ${newTxs.length} new transaction(s)`);
+    console.log(`\n🔍 ${newTxs.length} new transaction(s)`);
 
     // Process oldest first
     newTxs.sort((a, b) => {
@@ -317,13 +265,18 @@ async function pollBlockchain() {
       await processDeposit(tx);
     }
 
-    // Save the latest LT so we don't re-process
     const latestLt = txs[0]?.transaction_id?.lt || lastLt;
     await setLastProcessedLt(latestLt);
   } catch (e) {
     console.error("\n❌ Poll error:", e.message);
   }
 }
+
+// ─── HEALTH CHECK (required by Railway/Fly.io) ───────────────────────────────
+createServer((req, res) => {
+  res.writeHead(200);
+  res.end("TonPlay Automation Server is running ✅");
+}).listen(3000, () => console.log("🌐 Health check server on port 3000"));
 
 // ─── START ────────────────────────────────────────────────────────────────────
 async function main() {
@@ -333,29 +286,17 @@ async function main() {
 
   initFirebase();
 
-  await tgSend("🤖 *TonPlay Automation Server started!*\n\nNow watching for deposits automatically.");
+  await tgSend("🤖 *TonPlay Automation Server started!*\n\nWatching for deposits automatically.");
 
-  console.log(`\n🔗 Watching wallet: ${CONFIG.YOUR_WALLET}`);
+  console.log(`\n🔗 Watching: ${CONFIG.YOUR_WALLET}`);
   console.log(`⏱️  Polling every ${CONFIG.POLL_INTERVAL_MS / 1000}s`);
-  console.log(`💸 Withdraw check every ${CONFIG.WITHDRAW_INTERVAL_MS / 1000}s\n`);
 
-  // Initial run
   await pollBlockchain();
   await processWithdrawRequests();
 
-  // Set up recurring intervals
   setInterval(pollBlockchain, CONFIG.POLL_INTERVAL_MS);
   setInterval(processWithdrawRequests, CONFIG.WITHDRAW_INTERVAL_MS);
 }
-
-// ─── MINIMAL HTTP HEALTH CHECK (required by Fly.io) ──────────────────────────
-// This tiny server just responds "OK" so Fly.io knows the app is alive.
-// It does NOT affect any game logic.
-import { createServer } from "http";
-createServer((req, res) => {
-  res.writeHead(200);
-  res.end("TonPlay Automation Server is running ✅");
-}).listen(3000, () => console.log("🌐 Health check server on port 3000"));
 
 main().catch((e) => {
   console.error("Fatal error:", e);
